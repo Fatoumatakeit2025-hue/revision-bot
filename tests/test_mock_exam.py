@@ -54,6 +54,7 @@ def test_reponse_vide_vaut_zero():
     client = FakeClient('[{"score": 10, "comment": "x"}, {"score": 4, "comment": "y"}]')
     resultats = grade_exam(QUESTIONS, ["", "b"], client=client)
     assert resultats[0]["score"] == 0
+    assert resultats[0]["comment"] == "Aucune réponse donnée."
 
 
 def test_correction_invalide():
