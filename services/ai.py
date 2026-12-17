@@ -1,3 +1,8 @@
+import logging
+
+from services.quota import register_call
+
+logger = logging.getLogger(__name__)
 import json
 import os
 import re
@@ -33,15 +38,21 @@ def get_client():
 
 
 def ask(prompt, system, client=None):
-    client = client or get_client()
-    response = client.chat.completions.create(
-        model=os.getenv("GROQ_MODEL"),
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ],
-        temperature=0.3,
-    )
+    if client is None:
+        client = get_client()
+        register_call()  # lève QuotaExceeded si la limite du jour est atteinte
+    try:
+        response = client.chat.completions.create(
+            model=os.getenv("GROQ_MODEL"),
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.3,
+        )
+    except Exception as e:
+        logger.warning("Appel IA échoué : %s", type(e).__name__)
+        raise
     return response.choices[0].message.content.strip()
 
 
