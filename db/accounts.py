@@ -7,11 +7,27 @@ from services.security import (
 )
 
 SESSION_DAYS = 30
+MAX_LOGIN_FAILS = 5
+LOCK_MINUTES = 15
 _DUMMY_HASH = hash_password("mot-de-passe-factice")
 
 
 class UsernameTaken(Exception):
     pass
+
+
+class LoginLocked(Exception):
+    pass
+
+
+def _ensure_failures_table(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS login_failures (
+            username TEXT PRIMARY KEY COLLATE NOCASE,
+            fails INTEGER NOT NULL,
+            locked_until TEXT
+        )
+    """)
 
 
 def _ensure_tables(conn):
@@ -53,20 +69,48 @@ def create_account(username, password, path=DB_PATH):
     return user_id
 
 
-def login(username, password, path=DB_PATH):
-    """Retourne (jeton, date d'expiration) ou None si les identifiants sont faux."""
+def login(username, password, path=DB_PATH, now=None):
+    """Retourne (jeton, expiration), None si les identifiants sont faux, ou lève LoginLocked."""
+    now = now or datetime.now()
     with get_connection(path) as conn:
         _ensure_tables(conn)
+        _ensure_failures_table(conn)
+        failure = conn.execute(
+            "SELECT fails, locked_until FROM login_failures WHERE username = ?",
+            (username,),
+        ).fetchone()
+        if (
+            failure
+            and failure["locked_until"]
+            and datetime.fromisoformat(failure["locked_until"]) > now
+        ):
+            raise LoginLocked()
+
         row = conn.execute(
             "SELECT user_id, password_hash FROM accounts WHERE username = ?",
             (username,),
         ).fetchone()
         stored = row["password_hash"] if row else _DUMMY_HASH
         ok = verify_password(password, stored)
-        if row is None or not ok:
+        if row is None:
             return None
+        if not ok:
+            fails = (failure["fails"] if failure else 0) + 1
+            locked_until = None
+            if fails >= MAX_LOGIN_FAILS:
+                locked_until = (now + timedelta(minutes=LOCK_MINUTES)).isoformat()
+                fails = 0
+            conn.execute(
+                "INSERT INTO login_failures (username, fails, locked_until) VALUES (?, ?, ?) "
+                "ON CONFLICT(username) DO UPDATE SET "
+                "fails = excluded.fails, locked_until = excluded.locked_until",
+                (username, fails, locked_until),
+            )
+            return None
+
+        conn.execute("DELETE FROM login_failures WHERE username = ?", (username,))
         token = new_token()
-        expires = datetime.now() + timedelta(days=SESSION_DAYS)
+        expires = now + timedelta(days=SESSION_DAYS)
         conn.execute(
             "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
             (hash_token(token), row["user_id"], expires.isoformat()),

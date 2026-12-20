@@ -1,3 +1,8 @@
+from db.challenges import (
+    AlreadyFinished, ChallengeExpired, ChallengeNotFound, TooManyAttempts,
+    create_challenge, join_challenge, leaderboard, submit_answers,
+)
+from services.qcm import generate_qcm
 import logging
 from contextlib import asynccontextmanager
 
@@ -6,8 +11,10 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from db.accounts import (
-    UsernameTaken, create_account, get_username, login, logout, user_for_token,
+    LoginLocked, UsernameTaken, create_account, get_username, login, logout,
+    user_for_token,
 )
+
 from db.courses import get_owned_course, owns_question
 from db.database import (
     DB_PATH, add_course, add_question, get_courses, get_due_questions,
@@ -20,6 +27,9 @@ from services.security import (
 )
 from services.validation import (
     MAX_ANSWER_CHARS, MAX_COURSE_CHARS, MAX_QUESTION_CHARS, MAX_TITLE, clean_text,
+)
+from services.quota import (
+    QuotaExceeded, register_user_call, user_calls_today, user_daily_limit,
 )
 
 logger = logging.getLogger(__name__)
@@ -102,6 +112,14 @@ def owned_course_or_404(user_id, course_id, path):
         raise HTTPException(status_code=404, detail="Cours introuvable.")
     return course
 
+def charge_ai_quota(user_id, path):
+    try:
+        register_user_call(user_id, path)
+    except QuotaExceeded:
+        raise HTTPException(
+            status_code=429, detail="Quota d'IA du jour atteint. Réessaie demain."
+        )
+
 
 # ---------- Général et comptes ----------
 
@@ -132,7 +150,12 @@ def register(data: Credentials, path: str = Depends(get_db_path)):
 
 @app.post("/auth/login")
 def connexion(data: Credentials, path: str = Depends(get_db_path)):
-    result = login(data.username, data.password, path)
+    try:
+        result = login(data.username, data.password, path)
+    except LoginLocked:
+        raise HTTPException(
+            status_code=429, detail="Trop d'essais. Réessaie dans 15 minutes."
+        )
     if result is None:
         raise HTTPException(status_code=401, detail="Identifiants incorrects.")
     token, expires = result
@@ -147,7 +170,11 @@ def deconnexion(token: str = Depends(bearer_token), path: str = Depends(get_db_p
 
 @app.get("/me")
 def me(user_id: int = Depends(current_user), path: str = Depends(get_db_path)):
-    return {"username": get_username(user_id, path)}
+    return {
+        "username": get_username(user_id, path),
+        "ai_calls_today": user_calls_today(user_id, path),
+        "ai_daily_limit": user_daily_limit(),
+    }
 
 
 # ---------- Cours ----------
@@ -197,6 +224,7 @@ def generate_cards(
     course = owned_course_or_404(user_id, course_id, path)
     if not course["content"].strip():
         raise HTTPException(status_code=422, detail="Ce cours n'a pas de texte.")
+    charge_ai_quota(user_id, path)
     try:
         cards = generator(course["content"], n=n)
     except Exception as e:
@@ -260,14 +288,129 @@ def ask_course(
     question = clean_text(data.question, MAX_QUESTION_CHARS)
     if not question:
         raise HTTPException(status_code=422, detail="La question est vide.")
+    quota_atteint = False
     try:
+        register_user_call(user_id, path)
         return {"answer": answerer(question, [course]), "source": "ai"}
+    except QuotaExceeded:
+        quota_atteint = True
     except Exception as e:
         logger.warning("IA indisponible : %s", type(e).__name__)
     results = answer(question, [course])
     if not results:
+        if quota_atteint:
+            raise HTTPException(
+                status_code=429,
+                detail="Quota d'IA du jour atteint et rien trouvé dans ce cours.",
+            )
         raise HTTPException(
             status_code=503,
             detail="L'IA est indisponible et rien n'a été trouvé dans ce cours.",
         )
     return {"answer": "\n\n".join(p for _, _, p in results), "source": "search"}
+
+def get_qcm_generator():
+    return generate_qcm
+
+
+class ChallengeIn(BaseModel):
+    title: str = Field(default="", max_length=MAX_TITLE)
+    n: int = Field(default=5, ge=3, le=20)
+    days: int = Field(default=7, ge=1, le=14)
+
+
+class JoinIn(BaseModel):
+    code: str = Field(min_length=1, max_length=20)
+
+
+class SubmitIn(BaseModel):
+    answers: list[int] = Field(max_length=20)
+
+
+@app.post("/courses/{course_id}/challenges", status_code=201)
+def create_challenge_endpoint(
+    course_id: int,
+    data: ChallengeIn,
+    user_id: int = Depends(current_user),
+    path: str = Depends(get_db_path),
+    generator=Depends(get_qcm_generator),
+):
+    course = owned_course_or_404(user_id, course_id, path)
+    if not course["content"].strip():
+        raise HTTPException(status_code=422, detail="Ce cours n'a pas de texte.")
+    charge_ai_quota(user_id, path)
+    try:
+        questions = generator(course["content"], n=data.n)
+    except Exception as e:
+        logger.warning("Création du QCM échouée : %s", type(e).__name__)
+        raise HTTPException(status_code=503, detail="L'IA est indisponible pour le moment.")
+    if len(questions) < 3:
+        raise HTTPException(
+            status_code=503,
+            detail="L'IA n'a pas produit assez de questions valides. Réessaie.",
+        )
+    title = clean_text(data.title, MAX_TITLE) or course["title"]
+    created = create_challenge(user_id, title, questions, data.days, path)
+    return {
+        "id": created["id"],
+        "code": created["code"],
+        "title": title,
+        "nb_questions": len(questions),
+        "expires_at": created["expires_at"].isoformat(),
+    }
+
+
+@app.post("/challenges/join")
+def join(
+    data: JoinIn,
+    user_id: int = Depends(current_user),
+    path: str = Depends(get_db_path),
+):
+    try:
+        return join_challenge(user_id, data.code, path)
+    except TooManyAttempts:
+        raise HTTPException(
+            status_code=429, detail="Trop de codes invalides aujourd'hui. Réessaie demain."
+        )
+    except ChallengeNotFound:
+        raise HTTPException(status_code=404, detail="Code invalide.")
+    except ChallengeExpired:
+        raise HTTPException(status_code=410, detail="Ce challenge est terminé.")
+    except AlreadyFinished as e:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Tu as déjà participé à ce challenge (n° {e.challenge_id}).",
+        )
+
+
+@app.post("/challenges/{challenge_id}/submit")
+def submit(
+    challenge_id: int,
+    data: SubmitIn,
+    user_id: int = Depends(current_user),
+    path: str = Depends(get_db_path),
+):
+    if any(a < -1 or a > 3 for a in data.answers):
+        raise HTTPException(status_code=422, detail="Réponse invalide.")
+    try:
+        return submit_answers(user_id, challenge_id, data.answers, path)
+    except ChallengeNotFound:
+        raise HTTPException(status_code=404, detail="Challenge introuvable.")
+    except ChallengeExpired:
+        raise HTTPException(status_code=410, detail="Ce challenge est terminé.")
+    except AlreadyFinished:
+        raise HTTPException(status_code=409, detail="Tu as déjà participé.")
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@app.get("/challenges/{challenge_id}/leaderboard")
+def ranking(
+    challenge_id: int,
+    user_id: int = Depends(current_user),
+    path: str = Depends(get_db_path),
+):
+    try:
+        return leaderboard(user_id, challenge_id, path)
+    except ChallengeNotFound:
+        raise HTTPException(status_code=404, detail="Challenge introuvable.")
