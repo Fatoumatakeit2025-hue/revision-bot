@@ -1,3 +1,9 @@
+from datetime import date
+
+from db.exams import get_exam, get_mock_results, set_exam
+from services.daily import daily_summary
+from services.planner import plan_revision
+from services.schedule import day_by_day
 from db.challenges import (
     AlreadyFinished, ChallengeExpired, ChallengeNotFound, TooManyAttempts,
     create_challenge, join_challenge, leaderboard, submit_answers,
@@ -414,3 +420,85 @@ def ranking(
         return leaderboard(user_id, challenge_id, path)
     except ChallengeNotFound:
         raise HTTPException(status_code=404, detail="Challenge introuvable.")
+    # ---------- Examen, planning et programme du jour ----------
+
+MAX_EXAM_HORIZON_DAYS = 365
+
+
+class ExamIn(BaseModel):
+    exam_date: date
+    target_grade: float = Field(ge=0, le=20)
+    hours_per_day: float = Field(gt=0, le=12)
+
+
+def exam_payload(exam, today=None):
+    today = today or date.today()
+    days_left = (exam["exam_date"] - today).days
+    info = {
+        "exam_date": exam["exam_date"],
+        "target_grade": exam["target_grade"],
+        "hours_per_day": exam["hours_per_day"],
+        "days_left": days_left,
+        "plan": None,
+        "schedule": [],
+    }
+    if days_left > 0:
+        info["plan"] = plan_revision(
+            exam["exam_date"], exam["target_grade"], exam["hours_per_day"], today
+        )
+    if days_left >= 0:
+        info["schedule"] = day_by_day(exam["exam_date"], exam["hours_per_day"], today)
+    return info
+
+
+@app.put("/courses/{course_id}/exam")
+def put_exam(
+    course_id: int,
+    data: ExamIn,
+    user_id: int = Depends(current_user),
+    path: str = Depends(get_db_path),
+):
+    owned_course_or_404(user_id, course_id, path)
+    if (data.exam_date - date.today()).days > MAX_EXAM_HORIZON_DAYS:
+        raise HTTPException(
+            status_code=422, detail="La date de l'examen doit être dans moins d'un an."
+        )
+    try:
+        plan_revision(data.exam_date, data.target_grade, data.hours_per_day)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    set_exam(course_id, data.exam_date, data.target_grade, data.hours_per_day, path)
+    return exam_payload(get_exam(course_id, path))
+
+
+@app.get("/courses/{course_id}/exam")
+def read_exam(
+    course_id: int,
+    user_id: int = Depends(current_user),
+    path: str = Depends(get_db_path),
+):
+    owned_course_or_404(user_id, course_id, path)
+    exam = get_exam(course_id, path)
+    if exam is None:
+        raise HTTPException(status_code=404, detail="Aucun examen enregistré pour ce cours.")
+    return exam_payload(exam)
+
+
+@app.get("/today")
+def today_program(user_id: int = Depends(current_user), path: str = Depends(get_db_path)):
+    today = date.today()
+    program = []
+    for course in get_courses(user_id, path):
+        exam = get_exam(course["id"], path)
+        nb_due = len(get_due_questions(course["id"], path=path))
+        summary = daily_summary(
+            course, exam, nb_due, get_mock_results(course["id"], path), today
+        )
+        summary["course_id"] = course["id"]
+        summary["today"] = None
+        if exam and exam["exam_date"] >= today:
+            summary["today"] = day_by_day(
+                exam["exam_date"], exam["hours_per_day"], today
+            )[0]
+        program.append(summary)
+    return program
