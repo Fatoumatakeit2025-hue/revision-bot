@@ -1,6 +1,11 @@
 from datetime import date
 
-from db.exams import get_exam, get_mock_results, set_exam
+from db.exams import get_exam, get_mock_results, save_mock_result, set_exam
+from db.mock_sessions import (
+    SessionExpired, SessionFinished, SessionNotFound,
+    create_session, finish_session, get_open_session,
+)
+from services.mock_exam import final_score, generate_mock_exam, grade_exam
 from services.daily import daily_summary
 from services.planner import plan_revision
 from services.schedule import day_by_day
@@ -502,3 +507,115 @@ def today_program(user_id: int = Depends(current_user), path: str = Depends(get_
             )[0]
         program.append(summary)
     return program
+# ---------- Examen blanc ----------
+
+def get_exam_generator():
+    return generate_mock_exam
+
+
+def get_exam_grader():
+    return grade_exam
+
+
+class MockSubmitIn(BaseModel):
+    answers: list[str] = Field(max_length=20)
+
+
+@app.post("/courses/{course_id}/mock-exam", status_code=201)
+def start_mock_exam(
+    course_id: int,
+    user_id: int = Depends(current_user),
+    path: str = Depends(get_db_path),
+    generator=Depends(get_exam_generator),
+):
+    course = owned_course_or_404(user_id, course_id, path)
+    if not course["content"].strip():
+        raise HTTPException(status_code=422, detail="Ce cours n'a pas de texte.")
+    exam = get_exam(course_id, path)
+    target = exam["target_grade"] if exam else 12
+    charge_ai_quota(user_id, path)
+    try:
+        questions = generator(course["content"], target)
+    except Exception as e:
+        logger.warning("Création de l'examen blanc échouée : %s", type(e).__name__)
+        raise HTTPException(status_code=503, detail="L'IA est indisponible pour le moment.")
+    if not questions:
+        raise HTTPException(
+            status_code=503, detail="L'IA n'a pas produit d'examen exploitable. Réessaie."
+        )
+    session_id = create_session(user_id, course_id, questions, path)
+    return {
+        "session_id": session_id,
+        "target_grade": target,
+        "questions": [
+            {"question": q["question"], "points": q["points"]} for q in questions
+        ],
+    }
+
+
+@app.post("/mock-exams/{session_id}/submit")
+def submit_mock_exam(
+    session_id: int,
+    data: MockSubmitIn,
+    user_id: int = Depends(current_user),
+    path: str = Depends(get_db_path),
+    grader=Depends(get_exam_grader),
+):
+    try:
+        session = get_open_session(user_id, session_id, path)
+    except SessionNotFound:
+        raise HTTPException(status_code=404, detail="Examen introuvable.")
+    except SessionFinished:
+        raise HTTPException(status_code=409, detail="Cet examen est déjà corrigé.")
+    except SessionExpired:
+        raise HTTPException(
+            status_code=410, detail="Cet examen a expiré (24 h). Recommence-en un."
+        )
+    questions = session["questions"]
+    if len(data.answers) != len(questions):
+        raise HTTPException(status_code=422, detail="Nombre de réponses incorrect.")
+    answers = [clean_text(a, MAX_ANSWER_CHARS) for a in data.answers]
+
+    charge_ai_quota(user_id, path)
+    try:
+        results = grader(questions, answers)
+    except Exception as e:
+        logger.warning("Correction échouée : %s", type(e).__name__)
+        results = None
+    if results is None:
+        raise HTTPException(
+            status_code=503,
+            detail="La correction automatique est indisponible. Réessaie dans un moment.",
+        )
+    if not finish_session(session_id, path):
+        raise HTTPException(status_code=409, detail="Cet examen est déjà corrigé.")
+
+    note = final_score(results)
+    save_mock_result(session["course_id"], note, path)
+    exam = get_exam(session["course_id"], path)
+    target = exam["target_grade"] if exam else 12
+    return {
+        "score": note,
+        "target_grade": target,
+        "reached": note >= target,
+        "results": [
+            {
+                "question": q["question"],
+                "points": q["points"],
+                "score": r["score"],
+                "comment": r["comment"],
+                "model_answer": q["model_answer"],
+            }
+            for q, r in zip(questions, results)
+        ],
+    }
+
+
+@app.get("/courses/{course_id}/mock-exams")
+def mock_history(
+    course_id: int,
+    user_id: int = Depends(current_user),
+    path: str = Depends(get_db_path),
+):
+    owned_course_or_404(user_id, course_id, path)
+    return get_mock_results(course_id, path)
